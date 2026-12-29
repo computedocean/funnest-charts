@@ -7,6 +7,7 @@ import { Interaction, type HitRegion, type InteractionHost } from './interaction
 import { BarStore } from './model/bar-store.js';
 import { PRICE_BAR_KINDS, PriceBarStore, type PriceBarKind } from './model/price-bars.js';
 import { logTicks, niceTicks, PriceScale, type PriceScaleMode } from './model/price-scale.js';
+import { steadyRange } from './model/steady-range.js';
 import { computeTimeTicks, defaultTimeZone, TimeFormatter, type Locale, browserLocale } from './model/time-format.js';
 import { DEFAULT_TIME_SCALE_OPTIONS, TimeScale, type IndexRange, type TimeScaleOptions } from './model/time-scale.js';
 import { decimalsOf, formatCompact, formatPrice, resolveTickSize, roundToTick } from './price.js';
@@ -389,6 +390,8 @@ function shade(color: string): string {
 const PRICE_TWEEN_MS = 260;
 /** 가격 축 애니메이션: each frame the axis covers 1 - e^(-dt / this) of the way left. */
 const AXIS_TWEEN_TAU = 70;
+/** The same while a replay plays: gentler, as the range moves on its own there. */
+const REPLAY_AXIS_TWEEN_TAU = 140;
 /** 로드 시 그리기 효과: how long the series takes to draw in. */
 const REVEAL_MS = 750;
 
@@ -617,6 +620,8 @@ export class Chart {
   /** Pieces of the next hidden bar already shown. */
   private replayShown = 0;
   private replaySelecting = false;
+  /** While replaying: the range each auto-fitted scale keeps, so the candles don't shake (steadyRange). */
+  private readonly steady = new Map<string, [number, number]>();
   /** 가격 변동 애니메이션: the last bar's close sliding from `from` to `to` (performance.now() at `start`). */
   private priceTween: { time: number; from: number; to: number; start: number } | null = null;
   /** 가격 축 애니메이션: the price-pane range on screen, easing toward the fitted one each frame. */
@@ -2436,6 +2441,7 @@ export class Chart {
     this.timeScale.barCount = this.store.length;
     this.timeScale.rightOffset = Math.max(this.timeScale.options.rightOffset, 10);
     this.timeScale.clamp();
+    this.steady.clear();
     this.fitPrice();
     this.dataVersion++;
     this.invalidate();
@@ -2602,6 +2608,7 @@ export class Chart {
     }
     this.stopReplayTimer();
     this.replayState = null;
+    this.steady.clear();
     this.replayShown = 0;
     this.replayPieces.clear();
     if (restore) {
@@ -2822,6 +2829,7 @@ export class Chart {
    * ChartOptions.priceAutoScale false — just this once (the axis stays put afterwards).
    */
   private fitPrice(): void {
+    this.steady.delete('main');
     if (this.autoScaleOnFit || this.mainScale.autoScale) this.mainScale.autoScale = true;
     else this.fitOnce = true;
   }
@@ -2849,6 +2857,7 @@ export class Chart {
     const scale = this.lowerScale(pane);
     if (!scale || this.settingsValue.lockView || scale.autoScale === on) return;
     scale.autoScale = on;
+    this.steady.delete(pane);
     this.invalidate();
   }
 
@@ -2885,6 +2894,7 @@ export class Chart {
   resetView(): void {
     if (this.settingsValue.lockView) return;
     this.timeScale.reset();
+    this.steady.clear();
     this.fitPrice();
     this.volumeScale.autoScale = true;
     for (const scale of this.indicatorScales.values()) scale.autoScale = true;
@@ -3284,7 +3294,7 @@ export class Chart {
       compareOverlays = this.compareOverlays(this.percentBaseIndex);
       highLow = this.autoScale(range, [...overlays.map((o) => o.output), ...compareOverlays]);
       if (this.settingsValue.lockRatio) this.keepPriceBarRatio();
-      for (const pane of subPanes) this.autoScaleIndicator(pane.scale, pane.output, range);
+      for (const pane of subPanes) this.autoScaleIndicator(pane.config.id, pane.scale, pane.output, range);
 
       // Ticks span the pane's whole visible price range (margins and legend inset included),
       // so the grid covers the full background like TradingView, not just the data band.
@@ -3303,7 +3313,9 @@ export class Chart {
       if (last) measure(this.mainValueFormat()(last.close));
       if (this.countdownLabel) measure(this.countdownLabel);
       subPanes.forEach((p, i) => subTicks[i]!.forEach((v) => measure(tickFormat(subTicks[i]!, p.output)(v))));
-      const needed = Math.max(MIN_PRICE_AXIS_WIDTH, Math.ceil((labelWidth + 20) / 8) * 8);
+      let needed = Math.max(MIN_PRICE_AXIS_WIDTH, Math.ceil((labelWidth + 20) / 8) * 8);
+      // Replaying, it only grows: digits differ in width, and the chart would step sideways with them.
+      if (this.replayState) needed = Math.max(needed, this.priceAxisWidth);
       if (needed === this.priceAxisWidth) break;
       this.priceAxisWidth = needed;
     }
@@ -3314,7 +3326,7 @@ export class Chart {
     if (this.easeAxis()) priceTicks = this.mainTicks(mainHeight);
 
     // Own scales over the candles: each fitted to the price pane as it now stands.
-    const owned = ownScaled.map((o) => ({ ...o, fit: this.fitOwnScale(o.output, range, mainHeight) }));
+    const owned = ownScaled.map((o) => ({ ...o, fit: this.fitOwnScale(o.config.id, o.output, range, mainHeight) }));
     const ownScales: NonNullable<Frame['ownScales']> = [];
     for (const o of owned) {
       if (this.scaleOf(o.config) !== 'left' || !o.fit.output.series.length) continue;
@@ -3714,7 +3726,8 @@ export class Chart {
       this.axisShown = { ...target, at: now };
       return false;
     }
-    const k = 1 - Math.exp(-Math.min(100, Math.max(0, now - shown.at)) / AXIS_TWEEN_TAU);
+    const tau = this.replayState?.timer ? REPLAY_AXIS_TWEEN_TAU : AXIS_TWEEN_TAU;
+    const k = 1 - Math.exp(-Math.min(100, Math.max(0, now - shown.at)) / tau);
     const span = Math.max(1e-12, target.hi - target.lo);
     let lo = shown.lo + (target.lo - shown.lo) * k;
     let hi = shown.hi + (target.hi - shown.hi) * k;
@@ -3725,6 +3738,14 @@ export class Chart {
     scale.setRange(lo, hi);
     this.animating = true;
     return true;
+  }
+
+  /** What a scale fits to: [min, max], or while replaying a range that stays put as bars play (steadyRange). */
+  private steadied(id: string, min: number, max: number): [number, number] {
+    if (!this.replayState) return [min, max];
+    const range = steadyRange(this.steady.get(id) ?? null, min, max);
+    this.steady.set(id, range);
+    return range;
   }
 
   /** Auto-scales the price pane to visible candles and overlay indicators; returns the candle extremes. */
@@ -3763,20 +3784,22 @@ export class Chart {
           }
         }
       }
-      this.mainScale.setRange(min, max);
+      // 가격:봉 비율 고정 sets its own range from the fitted one.
+      if (this.settingsValue.lockRatio) this.mainScale.setRange(min, max);
+      else this.mainScale.setRange(...this.steadied('main', min, max));
     }
-    if (this.volumeScale.autoScale) this.volumeScale.setRange(0, maxVolume || 1);
+    if (this.volumeScale.autoScale) this.volumeScale.setRange(...this.steadied('volume', 0, maxVolume || 1));
     return highIndex >= 0 ? { highIndex, lowIndex } : null;
   }
 
-  private autoScaleIndicator(scale: PriceScale, output: IndicatorOutput, range: IndexRange): void {
+  private autoScaleIndicator(id: string, scale: PriceScale, output: IndicatorOutput, range: IndexRange): void {
     if (!scale.autoScale) return;
     if (output.range) {
       scale.setRange(output.range[0], output.range[1]);
       return;
     }
     const extent = this.valueExtent(output, range);
-    if (extent) scale.setRange(extent[0], extent[1]);
+    if (extent) scale.setRange(...this.steadied(id, extent[0], extent[1]));
     else scale.setRange(0, 1);
   }
 
@@ -3786,8 +3809,9 @@ export class Chart {
    * into prices there so it's drawn like any overlay. `toPrice` says where a value of its own
    * lands; `lo` / `hi` its range (for its labels).
    */
-  private fitOwnScale(output: IndicatorOutput, range: IndexRange, height: number): { output: IndicatorOutput; toPrice: (v: number) => number; lo: number; hi: number } {
-    let [lo, hi] = output.range ?? this.valueExtent(output, range) ?? [0, 1];
+  private fitOwnScale(id: string, output: IndicatorOutput, range: IndexRange, height: number): { output: IndicatorOutput; toPrice: (v: number) => number; lo: number; hi: number } {
+    const extent = output.range ? null : this.valueExtent(output, range);
+    let [lo, hi] = output.range ?? (extent ? this.steadied(id, extent[0], extent[1]) : [0, 1]);
     if (!(hi - lo > 1e-12)) [lo, hi] = [lo - 1, hi + 1];
     const top = this.mainScale.insetTop + height * OWN_SCALE_MARGIN;
     const bottom = height * (1 - OWN_SCALE_MARGIN);
@@ -4149,7 +4173,10 @@ export class Chart {
         // With the ratio kept this re-centers on the candles (the ratio stays). 자동 맞춤 off by
         // default (ChartOptions.priceAutoScale): the price pane is fitted once and stays off.
         if (pane === 'main') this.fitPrice();
-        else this.paneScale(pane).autoScale = true;
+        else {
+          this.paneScale(pane).autoScale = true;
+          this.steady.delete(pane);
+        }
         this.invalidate();
       },
       resetView: () => this.resetView(),
